@@ -7,6 +7,24 @@ from config import OWNER_IDS, Tariff
 
 DATABASE = "data/bot.db"
 
+NO_SUB_TAG = "#без_подписки"
+
+
+def normalize_tag(tag):
+    tag = tag.strip().lower().replace(" ", "_")
+
+    if not tag.startswith("#"):
+        tag = f"#{tag}"
+
+    return tag
+
+
+# Все теги, которые считаются "статусными": у пользователя должен быть ровно один
+STATUS_TAGS = sorted(
+    {normalize_tag(t.value) for t in Tariff}
+    | {"#recurring", "#one_time", "#trial", "#unknown", NO_SUB_TAG}
+)
+
 
 @contextmanager
 def get_db():
@@ -24,8 +42,6 @@ def get_db():
         conn.close()
 
 
-
-
 def init_db():
 
     with get_db() as db:
@@ -40,13 +56,38 @@ def init_db():
                 tariff TEXT DEFAULT NULL,
                 trial_used BOOLEAN DEFAULT FALSE,
                 delete_on_expiration BOOLEAN DEFAULT TRUE,
-                subscription_id TEXT DEFAULT NULL
+                subscription_id TEXT DEFAULT NULL,
+                reminder_sent BOOLEAN DEFAULT FALSE,
+                cancel_at_period_end BOOLEAN DEFAULT FALSE
             )
         """)
 
         db.commit()
 
+    migrate_subscription_flags()
     migrate_tags()
+
+
+def migrate_subscription_flags():
+
+    with get_db() as db:
+
+        columns = {
+            row["name"]
+            for row in db.execute("PRAGMA table_info(users)").fetchall()
+        }
+
+        if "reminder_sent" not in columns:
+            db.execute(
+                "ALTER TABLE users ADD COLUMN reminder_sent BOOLEAN DEFAULT FALSE"
+            )
+
+        if "cancel_at_period_end" not in columns:
+            db.execute(
+                "ALTER TABLE users ADD COLUMN cancel_at_period_end BOOLEAN DEFAULT FALSE"
+            )
+
+        db.commit()
 
 
 def migrate_tags():
@@ -154,6 +195,7 @@ def migrate_tags():
             db.rollback()
             raise
 
+
 def add_user(user):
 
     with get_db() as db:
@@ -180,7 +222,6 @@ def add_user(user):
         db.commit()
 
 
-
 def get_all_users():
 
     with get_db() as db:
@@ -201,7 +242,6 @@ def get_all_users():
             OWNER_IDS,
         ).fetchall()
 
-
         return [
             (
                 row["user_id"],
@@ -209,6 +249,45 @@ def get_all_users():
             )
             for row in rows
         ]
+
+
+def _set_status_tag(db, user_id, tag):
+    """
+    Оставляет пользователю ровно один статусный тег
+    (тариф или #без_подписки). Остальные теги не трогает.
+    """
+
+    names = sorted(set(STATUS_TAGS) | {tag})
+    placeholders = ",".join("?" for _ in names)
+
+    db.execute(
+        f"""
+        DELETE FROM user_tags
+        WHERE user_id = ?
+        AND tag_id IN (
+            SELECT id FROM tags
+            WHERE name IN ({placeholders})
+        )
+        """,
+        (user_id, *names),
+    )
+
+    db.execute(
+        "INSERT OR IGNORE INTO tags (name) VALUES (?)",
+        (tag,),
+    )
+
+    db.execute(
+        """
+        INSERT OR IGNORE INTO user_tags
+            (user_id, tag_id)
+        SELECT ?, id
+        FROM tags
+        WHERE name = ?
+        """,
+        (user_id, tag),
+    )
+
 
 def activate_subscription(
     user_id,
@@ -227,7 +306,9 @@ def activate_subscription(
                 is_subscribed = TRUE,
                 subscribed_until = ?,
                 tariff = ?,
-                subscription_id = ?
+                subscription_id = ?,
+                reminder_sent = FALSE,
+                cancel_at_period_end = FALSE
 
             WHERE user_id = ?
             """,
@@ -239,47 +320,33 @@ def activate_subscription(
             ),
         )
 
+        _set_status_tag(db, user_id, normalize_tag(tariff))
 
-        # Удаляем тег без подписки
-        db.execute("""
-            DELETE FROM user_tags
+        db.commit()
+
+
+def deactivate_subscription(user_id):
+
+    with get_db() as db:
+
+        db.execute(
+            """
+            UPDATE users
+
+            SET
+                is_subscribed = FALSE,
+                subscribed_until = NULL,
+                tariff = NULL,
+                subscription_id = NULL,
+                reminder_sent = FALSE,
+                cancel_at_period_end = FALSE
+
             WHERE user_id = ?
-            AND tag_id IN (
-                SELECT id FROM tags
-                WHERE name = '#без_подписки'
-            )
-        """, (user_id,))
+            """,
+            (user_id,),
+        )
 
-        # Удаляем старые теги тарифов
-        db.execute("""
-            DELETE FROM user_tags
-            WHERE user_id = ?
-            AND tag_id IN (
-                SELECT id FROM tags
-                WHERE name IN (
-                    '#recurring',
-                    '#one_time',
-                    '#trial'
-                )
-            )
-        """, (user_id,))
-
-        # Создаём тег нового тарифа
-        tag = normalize_tag(tariff)
-
-        db.execute("""
-            INSERT OR IGNORE INTO tags (name)
-            VALUES (?)
-        """, (tag,))
-
-        # Привязываем тег к пользователю
-        db.execute("""
-            INSERT OR IGNORE INTO user_tags
-                (user_id, tag_id)
-            SELECT ?, id
-            FROM tags
-            WHERE name = ?
-        """, (user_id, tag))
+        _set_status_tag(db, user_id, NO_SUB_TAG)
 
         db.commit()
 
@@ -309,6 +376,21 @@ def update_subscription_end(
         db.commit()
 
 
+def set_cancel_at_period_end(user_id, value):
+
+    with get_db() as db:
+
+        db.execute(
+            """
+            UPDATE users
+            SET cancel_at_period_end = ?
+            WHERE user_id = ?
+            """,
+            (bool(value), user_id),
+        )
+
+        db.commit()
+
 
 def get_subscription_end(user_id):
 
@@ -325,20 +407,16 @@ def get_subscription_end(user_id):
             ),
         ).fetchone()
 
-
         if not row:
             return None
 
-
         if not row["subscribed_until"]:
             return None
-
 
         return datetime.strptime(
             row["subscribed_until"],
             "%Y-%m-%d %H:%M:%S"
         )
-
 
 
 def get_subscription_id(user_id):
@@ -356,13 +434,10 @@ def get_subscription_id(user_id):
             ),
         ).fetchone()
 
-
         if not row:
             return None
 
-
         return row["subscription_id"]
-
 
 
 def get_user_tariff(user_id):
@@ -380,13 +455,10 @@ def get_user_tariff(user_id):
             ),
         ).fetchone()
 
-
         if not row:
             return None
 
-
         return row["tariff"]
-
 
 
 def is_subscribed(user_id):
@@ -404,75 +476,109 @@ def is_subscribed(user_id):
             ),
         ).fetchone()
 
-
         return bool(row and row["is_subscribed"])
 
 
 def get_subscription_status():
+    """
+    Возвращает (expired, reminder).
+
+    expired  — только trial / one_time. Recurring здесь нет:
+               его заканчивает Stripe (customer.subscription.deleted).
+    reminder — все, у кого до конца меньше 2 дней и напоминание ещё не слали.
+    """
 
     with get_db() as db:
 
-        now = datetime.now().replace(
-            second=0,
-            microsecond=0
-        )
+        now = datetime.now().replace(microsecond=0)
+        now_s = now.strftime("%Y-%m-%d %H:%M:%S")
+        soon_s = (now + timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
 
         expired = db.execute(
             """
             SELECT user_id, tariff
             FROM users
-            WHERE
-                is_subscribed = TRUE
-                AND delete_on_expiration = TRUE
-                AND datetime(subscribed_until)
-                <= datetime(?)
+            WHERE is_subscribed = TRUE
+              AND delete_on_expiration = TRUE
+              AND tariff != ?
+              AND datetime(subscribed_until) <= datetime(?)
             """,
-            (
-                now.strftime("%Y-%m-%d %H:%M:%S"),
-            ),
+            (Tariff.RECURRING.value, now_s),
         ).fetchall()
-
-        reminder_time = (
-            now + timedelta(days=2)
-        )
 
         reminder = db.execute(
             """
-            SELECT user_id, tariff
+            SELECT user_id, tariff, cancel_at_period_end
             FROM users
-            WHERE
-                is_subscribed = TRUE
-                AND delete_on_expiration = TRUE
-                AND strftime('%Y-%m-%d %H:%M',
-                subscribed_until)
-                =
-                strftime('%Y-%m-%d %H:%M',
-                ?)
+            WHERE is_subscribed = TRUE
+              AND delete_on_expiration = TRUE
+              AND reminder_sent = FALSE
+              AND datetime(subscribed_until) > datetime(?)
+              AND datetime(subscribed_until) <= datetime(?)
             """,
-            (
-                reminder_time.strftime(
-                    "%Y-%m-%d %H:%M:%S"
-                ),
-            ),
+            (now_s, soon_s),
         ).fetchall()
 
-        return (
-            [
-                {
-                    "user_id": row["user_id"],
-                    "tariff": row["tariff"],
-                }
-                for row in expired
-            ],
-            [
-                {
-                    "user_id": row["user_id"],
-                    "tariff": row["tariff"],
-                }
-                for row in reminder
-            ],
+    return (
+        [
+            {"user_id": r["user_id"], "tariff": r["tariff"]}
+            for r in expired
+        ],
+        [
+            {
+                "user_id": r["user_id"],
+                "tariff": r["tariff"],
+                "cancel": bool(r["cancel_at_period_end"]),
+            }
+            for r in reminder
+        ],
+    )
+
+
+def mark_reminder_sent(user_id):
+
+    with get_db() as db:
+
+        db.execute(
+            """
+            UPDATE users
+            SET reminder_sent = TRUE
+            WHERE user_id = ?
+            """,
+            (user_id,),
         )
 
+        db.commit()
+
+
+def get_stale_recurring():
+    """
+    Recurring-пользователи, у которых дата окончания прошла больше суток назад,
+    а ни продления, ни отмены от Stripe не пришло (потерянный вебхук).
+    """
+
+    with get_db() as db:
+
+        limit = (
+            datetime.now() - timedelta(days=1)
+        ).strftime("%Y-%m-%d %H:%M:%S")
+
+        rows = db.execute(
+            """
+            SELECT user_id, subscription_id
+            FROM users
+            WHERE is_subscribed = TRUE
+              AND tariff = ?
+              AND subscription_id IS NOT NULL
+              AND datetime(subscribed_until) <= datetime(?)
+            """,
+            (Tariff.RECURRING.value, limit),
+        ).fetchall()
+
+        return [
+            (r["user_id"], r["subscription_id"])
+            for r in rows
+        ]
 
 
 def get_subscription_info(user_id):
@@ -484,7 +590,8 @@ def get_subscription_info(user_id):
             SELECT
                 is_subscribed,
                 subscribed_until,
-                tariff
+                tariff,
+                cancel_at_period_end
 
             FROM users
 
@@ -495,22 +602,18 @@ def get_subscription_info(user_id):
             ),
         ).fetchone()
 
-
         if not row:
             return None
 
-
-        if not row["is_subscribed"]:
+        if not row["is_subscribed"] or not row["subscribed_until"]:
             return {
                 "is_subscribed": False
             }
-
 
         until = datetime.strptime(
             row["subscribed_until"],
             "%Y-%m-%d %H:%M:%S"
         )
-
 
         days_left = max(
             0,
@@ -521,7 +624,6 @@ def get_subscription_info(user_id):
             ).days
         )
 
-
         return {
             "is_subscribed": True,
             "until": until.strftime(
@@ -529,59 +631,9 @@ def get_subscription_info(user_id):
             ),
             "days_left": days_left,
             "tariff": row["tariff"],
+            "cancel_at_period_end": bool(row["cancel_at_period_end"]),
         }
 
-def deactivate_subscription(user_id):
-
-    with get_db() as db:
-
-        db.execute(
-            """
-            UPDATE users
-
-            SET
-                is_subscribed = FALSE,
-                subscribed_until = NULL,
-                tariff = NULL,
-                subscription_id = NULL
-
-            WHERE user_id = ?
-            """,
-            (
-                user_id,
-            ),
-        )
-
-        
-        # Удаляем теги тарифов
-        db.execute("""
-            DELETE FROM user_tags
-            WHERE user_id = ?
-            AND tag_id IN (
-                SELECT id FROM tags
-                WHERE name IN (
-                    '#trial',
-                    '#recurring',
-                    '#one_time'
-                )
-            )
-        """, (user_id,))
-
-        # Создаём тег без подписки
-        db.execute("""
-            INSERT OR IGNORE INTO tags (name)
-            VALUES ('#без_подписки')
-        """)
-
-        db.execute("""
-            INSERT OR IGNORE INTO user_tags
-                (user_id, tag_id)
-            SELECT ?, id
-            FROM tags
-            WHERE name = '#без_подписки'
-        """, (user_id,))
-
-        db.commit()
 
 def has_used_trial(user_id):
 
@@ -598,11 +650,9 @@ def has_used_trial(user_id):
             ),
         ).fetchone()
 
-
         return bool(
             row and row["trial_used"]
         )
-
 
 
 def mark_trial_used(user_id):
@@ -623,17 +673,6 @@ def mark_trial_used(user_id):
         )
 
         db.commit()
-
-
-
-
-def normalize_tag(tag):
-    tag = tag.strip().lower().replace(" ", "_")
-
-    if not tag.startswith("#"):
-        tag = f"#{tag}"
-
-    return tag
 
 
 def add_user_tag(user_id, tag):

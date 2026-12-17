@@ -1,123 +1,143 @@
 import asyncio
+from datetime import datetime
 
+import stripe
+from access import revoke_access
+from config import STRIPE_SECRET_KEY, Tariff
 from database import (
+    get_stale_recurring,
     get_subscription_status,
-    deactivate_subscription,
+    mark_reminder_sent,
+    update_subscription_end,
 )
-
-from config import CHANNEL_ID, Tariff
-
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
+stripe.api_key = STRIPE_SECRET_KEY
+
 #
-# Частота проверки истекших пользователей в секундах (для тестов 1 минута)
+# Частота проверки в секундах
 #
-CHECK_TIME = 86400
+CHECK_TIME = 300
 
-async def check_expired_subscriptions(bot):
 
-    while True:
+async def send_reminders(bot, reminder_users):
 
-        print("Checking expired subs")
-        expired_users, reminder_users = get_subscription_status()
+    for user in reminder_users:
 
-        print("Expired ", expired_users)
-        print("Reminder ", reminder_users)
-        for user in reminder_users:
-            tariff = user["tariff"]
-            user_id = user["user_id"]
+        user_id = user["user_id"]
 
-            if tariff == Tariff.RECURRING:
+        auto_renew = (
+            user["tariff"] == Tariff.RECURRING.value
+            and not user["cancel"]
+        )
+
+        try:
+
+            if auto_renew:
 #
-# Сообщение напоминалки о автопродлении подписки
+# Сообщение напоминалки об автопродлении подписки
 #
                 await bot.send_message(
                     user_id,
-                    "⏳ Подписка на канал будет автоматически продена через 2 дня.\n\n"
+                    "⏳ Подписка на канал будет автоматически продлена через 2 дня.",
                 )
-            else:
 
-                keyboard = InlineKeyboardMarkup(
-#
-# Кнопка напоминалки пользователю продлить подписку
-#
-                    [[
-                        InlineKeyboardButton(
-                            "⭐ Продлить подписку",
-                            callback_data="buy_subscription",
-                        )
-                    ]]
-                )
+            else:
 #
 # Сообщение напоминалки пользователю продлить подписку
 #
                 await bot.send_message(
                     user_id,
-                    "⏳ Подписка на канал истечет через 2 дня.\n\n",
-                    reply_markup=keyboard,
-                )
-
-        for user in expired_users:
-
-            user_id = user['user_id']
-
-            try:
-
-                await bot.ban_chat_member(
-                    CHANNEL_ID,
-                    user_id,
-                )
-
-
-                await bot.unban_chat_member(
-                    CHANNEL_ID,
-                    user_id,
-                )
-
-#
-# Кнопка напоминалки пользователю купить подписку после истечения
-#
-                keyboard = InlineKeyboardMarkup(
-                    [
-                        [
+                    "⏳ Подписка на канал истечёт через 2 дня.",
+                    reply_markup=InlineKeyboardMarkup(
+                        [[
                             InlineKeyboardButton(
-                                "⭐ Купить подписку",
+                                "⭐ Продлить подписку",
                                 callback_data="buy_subscription",
                             )
-                        ]
-                    ]
+                        ]]
+                    ),
                 )
 
-#
-# Сообщения напоминалка пользователю о истечении подписки
-#
-                await bot.send_message(
+        except Exception as e:
+
+            print("Reminder error:", user_id, e)
+
+        finally:
+            # Помечаем в любом случае, чтобы не долбить тех, кто заблокировал бота
+            mark_reminder_sent(user_id)
+
+
+async def reconcile_recurring(bot):
+    """
+    Страховка на случай потерянных вебхуков: если дата recurring давно прошла,
+    спрашиваем у Stripe, что с подпиской на самом деле.
+    """
+
+    for user_id, sub_id in get_stale_recurring():
+
+        try:
+
+            sub = await asyncio.to_thread(
+                stripe.Subscription.retrieve,
+                sub_id,
+            )
+
+            status = sub["status"]
+
+            if status in ("canceled", "incomplete_expired", "unpaid"):
+
+                await revoke_access(bot, user_id)
+
+            elif status in ("active", "trialing"):
+
+                # Пропустили invoice.paid: просто обновляем дату
+                end = datetime.fromtimestamp(
+                    sub["items"]["data"][0]["current_period_end"]
+                )
+
+                update_subscription_end(
                     user_id,
-                    "❌ Ваша подписка истекла.\n\n"
-                    "Чтобы снова получить доступ, приобретите новую подписку.",
-                    reply_markup=keyboard,
+                    end.strftime("%Y-%m-%d %H:%M:%S"),
                 )
 
+            # past_due: Stripe ещё пытается списать, доступ не трогаем
 
-                deactivate_subscription(
-                    user_id
-                )
+        except Exception as e:
 
+            print("Reconcile error:", user_id, e)
+
+
+async def check_expired_subscriptions(bot):
+
+    while True:
+
+        try:
+
+            print("Checking expired subs")
+
+            expired_users, reminder_users = get_subscription_status()
+
+            print("Expired ", expired_users)
+            print("Reminder ", reminder_users)
+
+            await send_reminders(bot, reminder_users)
+
+            # Только trial / one_time. Recurring заканчивает Stripe.
+            for user in expired_users:
+
+                await revoke_access(bot, user["user_id"])
 
                 print(
                     "Удален пользователь с истекшей подпиской:",
-                    user_id,
+                    user["user_id"],
                 )
 
+            await reconcile_recurring(bot)
 
-            except Exception as e:
+        except Exception as e:
 
-                print(
-                    "Ошибка удаления:",
-                    user_id,
-                    e,
-                )
+            # Цикл не должен умирать из-за одной ошибки
+            print("Checker error:", e)
 
-        await asyncio.sleep(
-            CHECK_TIME
-        )
+        await asyncio.sleep(CHECK_TIME)

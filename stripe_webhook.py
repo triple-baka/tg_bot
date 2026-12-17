@@ -2,15 +2,43 @@ from datetime import datetime, timedelta
 
 import bot_instance
 import stripe
+from access import revoke_access
 from config import CHANNEL_ID, STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, Tariff
-from database import activate_subscription, deactivate_subscription, mark_trial_used
+from database import (
+    activate_subscription,
+    get_subscription_id,
+    mark_trial_used,
+    set_cancel_at_period_end,
+)
 from fastapi import APIRouter, Request
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from fastapi.responses import JSONResponse
 
 stripe.api_key = STRIPE_SECRET_KEY
 
 
 router = APIRouter()
+
+
+def _invoice_subscription_id(invoice):
+    """
+    В старых версиях Stripe API это invoice.subscription,
+    в новых — invoice.parent.subscription_details.subscription.
+    """
+    sub_id = invoice.get("subscription")
+
+    if sub_id:
+        return sub_id
+
+    parent = invoice.get("parent") or {}
+    details = parent.get("subscription_details") or {}
+
+    return details.get("subscription")
+
+
+def _period_end(subscription):
+    return datetime.fromtimestamp(
+        subscription["items"]["data"][0]["current_period_end"]
+    )
 
 
 @router.post("/stripe/webhook")
@@ -32,9 +60,11 @@ async def stripe_webhook(request: Request):
 
         print("Webhook error:", e)
 
-        return {"error": str(e)}
+        # 400, чтобы Stripe видел ошибку и ретраил
+        return JSONResponse({"error": str(e)}, status_code=400)
 
     event_type = event["type"]
+    bot = bot_instance.telegram_bot
 
 #
 # НОВАЯ ПОКУПКА
@@ -71,9 +101,7 @@ async def stripe_webhook(request: Request):
         if session["mode"] == "subscription":
 
             subscription = stripe.Subscription.retrieve(session["subscription"])
-            expires = datetime.fromtimestamp(
-                subscription["items"]["data"][0]["current_period_end"]
-            )
+            expires = _period_end(subscription)
 
             subscription_id = session["subscription"]
 
@@ -82,7 +110,7 @@ async def stripe_webhook(request: Request):
 #
         else:
             expires = (datetime.now() + timedelta(days=15)).replace(microsecond=0)
-        
+
         activate_subscription(
             telegram_user_id,
             expires.strftime("%Y-%m-%d %H:%M:%S"),
@@ -94,7 +122,7 @@ async def stripe_webhook(request: Request):
 
             mark_trial_used(telegram_user_id)
 
-        invite = await bot_instance.telegram_bot.create_chat_invite_link(
+        invite = await bot.create_chat_invite_link(
             chat_id=CHANNEL_ID,
             member_limit=1,
         )
@@ -102,7 +130,7 @@ async def stripe_webhook(request: Request):
 #
 # Сообщение со ссылкой на канал после успешной оплаты
 #
-        await bot_instance.telegram_bot.send_message(
+        await bot.send_message(
             chat_id=telegram_user_id,
             text=(
                 "✅ Ваша подписка активирована!\n\n"
@@ -121,34 +149,85 @@ async def stripe_webhook(request: Request):
 
         invoice = event["data"]["object"]
 
-        billing_reason = invoice["billing_reason"] if "billing_reason" in invoice else None
+        billing_reason = invoice.get("billing_reason")
 
         if billing_reason != "subscription_cycle":
             return {"received": True}
 
-        subscription = stripe.Subscription.retrieve(invoice["subscription"])
+        subscription_id = _invoice_subscription_id(invoice)
+
+        if not subscription_id:
+            print("invoice.paid without subscription id")
+            return {"received": True}
+
+        subscription = stripe.Subscription.retrieve(subscription_id)
 
         telegram_user_id = int(subscription.metadata["telegram_user_id"])
 
-        expires = datetime.fromtimestamp(
-            subscription["items"]["data"][0]["current_period_end"]
-        )
+        expires = _period_end(subscription)
 
         activate_subscription(
             telegram_user_id,
             expires.strftime("%Y-%m-%d %H:%M:%S"),
             Tariff.RECURRING.value,
-            invoice["subscription"],
+            subscription_id,
         )
 
 #
-# Сообщение о продлении подписки с помощью повторяющегося платжа
+# Если пользователя уже нет в канале (убрали вручную / по ошибке),
+# вместе с продлением отправляем новую ссылку
 #
-        await bot_instance.telegram_bot.send_message(
-            telegram_user_id, "✅ Подписка продлена!"
-        )
+        in_channel = True
+
+        try:
+            member = await bot.get_chat_member(CHANNEL_ID, telegram_user_id)
+            in_channel = member.status not in ("left", "kicked")
+        except Exception as e:
+            print("get_chat_member error:", e)
+            in_channel = False
+
+        text = "✅ Подписка продлена!"
+
+        if not in_channel:
+
+            invite = await bot.create_chat_invite_link(
+                chat_id=CHANNEL_ID,
+                member_limit=1,
+            )
+
+            text += f"\n\nСсылка на канал:\n{invite.invite_link}"
+
+#
+# Сообщение о продлении подписки с помощью повторяющегося платежа
+#
+        await bot.send_message(telegram_user_id, text)
 
         print("Renewed:", telegram_user_id)
+
+#
+# Не удалось списать оплату
+#
+    elif event_type == "invoice.payment_failed":
+
+        invoice = event["data"]["object"]
+
+        subscription_id = _invoice_subscription_id(invoice)
+
+        if subscription_id:
+
+            subscription = stripe.Subscription.retrieve(subscription_id)
+
+            telegram_user_id = int(subscription.metadata["telegram_user_id"])
+
+            try:
+                await bot.send_message(
+                    telegram_user_id,
+                    "⚠️ Не удалось списать оплату за подписку.\n\n"
+                    "Проверьте карту: Stripe попробует списать ещё раз. "
+                    "Если не получится, доступ будет закрыт.",
+                )
+            except Exception as e:
+                print("payment_failed notify error:", e)
 
 #
 # ПОЛНАЯ ОТМЕНА RECURRING
@@ -159,77 +238,57 @@ async def stripe_webhook(request: Request):
 
         telegram_user_id = int(subscription.metadata["telegram_user_id"])
 
-        try:
+        # Игнорируем удаление старой подписки, если у пользователя уже другая
+        if get_subscription_id(telegram_user_id) != subscription["id"]:
+            return {"received": True}
 
-            await bot_instance.telegram_bot.ban_chat_member(
-                CHANNEL_ID,
-                telegram_user_id,
-            )
+        await revoke_access(
+            bot,
+            telegram_user_id,
+            "❌ Подписка закончилась.\n\n"
+            "Чтобы снова получить доступ, оформите новую.",
+        )
 
-            await bot_instance.telegram_bot.unban_chat_member(
-                CHANNEL_ID,
-                telegram_user_id,
-            )
-
-#
-# Кнопки после отмены подписки
-#
-            keyboard = InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            "⭐ Купить подписку",
-                            callback_data="buy_subscription",
-                        )
-                    ]
-                ]
-            )
+        print("Subscription deleted:", telegram_user_id)
 
 #
-# Сообщение после отмены подписки
-#
-            await bot_instance.telegram_bot.send_message(
-                telegram_user_id,
-                "❌ Подписка закончилась.\n\n"
-                "Чтобы снова получить доступ, оформите новую.",
-                reply_markup=keyboard,
-            )
-
-            deactivate_subscription(telegram_user_id)
-
-            print("Subscription deleted:", telegram_user_id)
-
-        except Exception as e:
-
-            print("Delete error:", e)
-
-#
-# ОТКЛЮЧЕНИЕ АВТОПРОДЛЕНИЯ
+# ОТКЛЮЧЕНИЕ / ВКЛЮЧЕНИЕ АВТОПРОДЛЕНИЯ
 #
     elif event_type == "customer.subscription.updated":
 
         subscription = event["data"]["object"]
+        previous = event["data"].get("previous_attributes") or {}
 
-        if subscription.cancel_at_period_end:
+        # Реагируем только на реальное изменение флага, а не на любой update
+        if "cancel_at_period_end" in previous:
 
             telegram_user_id = int(subscription.metadata["telegram_user_id"])
 
-            expires = datetime.fromtimestamp(
-                subscription["items"]["data"][0]["current_period_end"]
-            )
+            if get_subscription_id(telegram_user_id) == subscription["id"]:
 
-#
-# Сообщение после отмены продления подписки
-#
-            await bot_instance.telegram_bot.send_message(
-                telegram_user_id,
-                (
-                    "⚠️ Автопродление отключено.\n\n"
-                    "Доступ будет до:\n"
-                    f"{expires.strftime('%d.%m.%Y %H:%M')}"
-                ),
-            )
+                cancel = bool(subscription["cancel_at_period_end"])
 
-            print("Cancel scheduled:", telegram_user_id)
+                set_cancel_at_period_end(telegram_user_id, cancel)
+
+                if cancel:
+
+                    expires = _period_end(subscription)
+
+                    text = (
+                        "⚠️ Автопродление отключено.\n\n"
+                        "Доступ будет до:\n"
+                        f"{expires.strftime('%d.%m.%Y %H:%M')}"
+                    )
+
+                else:
+
+                    text = "✅ Автопродление снова включено."
+
+                try:
+                    await bot.send_message(telegram_user_id, text)
+                except Exception as e:
+                    print("updated notify error:", e)
+
+                print("Cancel flag changed:", telegram_user_id, cancel)
 
     return {"received": True}
