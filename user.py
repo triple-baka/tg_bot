@@ -16,6 +16,7 @@ from database import (
     has_used_trial,
     add_user,
     add_user_tag,
+    add_message
 )
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -534,6 +535,7 @@ async def user_message(
     user = update.effective_user
     text = update.message.text
 
+    add_message(user.id, "user", text)
     sent = False
 
     for OWNER_ID in OWNER_IDS:
@@ -552,7 +554,7 @@ async def user_message(
                 reply_markup=InlineKeyboardMarkup([[
                         InlineKeyboardButton(
                             "↩️ Ответить пользователю",
-                            callback_data=f"open_{user.id}",
+                            callback_data=f"conv_open_{user.id}",
                         )
                     ]
                 ]),

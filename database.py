@@ -66,6 +66,7 @@ def init_db():
 
     migrate_subscription_flags()
     migrate_tags()
+    migrate_messages()
 
 
 def migrate_subscription_flags():
@@ -195,6 +196,100 @@ def migrate_tags():
             db.rollback()
             raise
 
+def migrate_messages():
+
+    with get_db() as db:
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                sender TEXT NOT NULL
+                    CHECK (sender IN ('user', 'owner', 'broadcast', 'bot')),
+                text TEXT NOT NULL,
+                created_at TIMESTAMP NOT NULL,
+
+                FOREIGN KEY(user_id)
+                    REFERENCES users(user_id)
+                    ON DELETE CASCADE
+            )
+        """)
+
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_messages_user
+            ON messages(user_id, id)
+        """)
+
+        db.commit()
+
+
+def add_message(user_id, sender, text):
+    """
+    user_id — чей это диалог (всегда пользователь, не owner).
+    sender  — 'user' | 'owner' | 'broadcast' | 'bot'.
+    Ошибка записи не должна ломать отправку сообщений.
+    """
+
+    try:
+
+        with get_db() as db:
+
+            db.execute(
+                """
+                INSERT INTO messages (user_id, sender, text, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    sender,
+                    text,
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                ),
+            )
+
+            db.commit()
+
+    except Exception as e:
+
+        print("add_message error:", user_id, sender, e)
+
+
+def get_messages(user_id, limit=200):
+    """Последние limit сообщений диалога, от старых к новым."""
+
+    with get_db() as db:
+
+        rows = db.execute(
+            """
+            SELECT sender, text, created_at
+            FROM messages
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (user_id, limit),
+        ).fetchall()
+
+        return [
+            {
+                "sender": r["sender"],
+                "text": r["text"],
+                "created_at": r["created_at"],
+            }
+            for r in reversed(rows)
+        ]
+
+
+def delete_messages(user_id):
+
+    with get_db() as db:
+
+        db.execute(
+            "DELETE FROM messages WHERE user_id = ?",
+            (user_id,),
+        )
+
+        db.commit()
 
 def add_user(user):
 

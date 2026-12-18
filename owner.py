@@ -1,23 +1,127 @@
 import traceback
+from datetime import datetime
 
 from config import CHANNEL_ID
 from database import (
+    add_message,
     add_user_tag,
+    add_user_tag_by_id,
     deactivate_subscription,
-    remove_user_tag,
-    selected_conversations,
+    delete_messages,
     get_all_tags,
     get_all_tags_with_ids,
-    get_user_tags,
-    get_users_by_tag,
-    get_users_by_tag_id,
     get_delete_on_expiration,
-    toggle_delete_on_expiration,
-    add_user_tag_by_id,
-    remove_user_tag_by_id,
+    get_messages,
+    get_user_tags,
+    get_users_by_tag_id,
     normalize_tag,
+    remove_user_tag_by_id,
+    toggle_delete_on_expiration,
 )
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+
+#
+# Подписи отправителей в истории диалога
+#
+SENDER_LABELS = {
+    "user": "👤 Пользователь",
+    "owner": "🧑‍💼 Вы",
+    "broadcast": "📢 Рассылка",
+    "bot": "🤖 Бот",
+}
+
+#
+# Все режимы ввода, которые сбрасываются при возврате в меню
+#
+INPUT_MODES = (
+    "manual_add_user",
+    "manual_remove_user",
+    "broadcast_mode",
+    "tag_broadcast_message",
+    "create_tag_user",
+    "broadcast_tag",
+    "broadcast_tag_id",
+    "chat_with",
+)
+
+
+def reset_input_modes(context):
+
+    for key in INPUT_MODES:
+        context.user_data.pop(key, None)
+
+
+def build_main_keyboard():
+    """Главное меню панели управления."""
+
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📨 Активные разговоры", callback_data="owner_conversations")],
+        [InlineKeyboardButton("📢 Сообщение всем пользователям", callback_data="owner_broadcast")],
+        [InlineKeyboardButton("📢 Рассылка по тегу", callback_data="owner_tag_broadcast")],
+        [InlineKeyboardButton("➕ Добавить пользователя в группу", callback_data="owner_add_user")],
+        [InlineKeyboardButton("➖ Убрать пользователя из группы", callback_data="owner_remove_user")],
+        [InlineKeyboardButton("📋 Все теги", callback_data="owner_all_tags")],
+        [InlineKeyboardButton("👥 Пользователи по тегу", callback_data="owner_users_by_tag")],
+    ])
+
+
+def build_user_keyboard(user_id):
+    """Меню конкретного пользователя."""
+
+    delete_button_text = (
+        "🗑 Удалять при окончании: ВКЛ"
+        if get_delete_on_expiration(user_id)
+        else "🗑 Удалять при окончании: ВЫКЛ"
+    )
+
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("💬 Открыть разговор", callback_data=f"conv_open_{user_id}")],
+        [InlineKeyboardButton("📋 Теги", callback_data=f"tag_list_{user_id}")],
+        [InlineKeyboardButton("🏷 Добавить тег", callback_data=f"tag_add_{user_id}")],
+        [InlineKeyboardButton("❌ Удалить тег", callback_data=f"tag_remove_{user_id}")],
+        [InlineKeyboardButton(delete_button_text, callback_data=f"toggle_delete_{user_id}")],
+        [InlineKeyboardButton("➕ Добавить в группу", callback_data=f"add_{user_id}")],
+        [InlineKeyboardButton("➖ Удалить из группы", callback_data=f"remove_{user_id}")],
+        [InlineKeyboardButton("⬅️ Назад", callback_data="owner_back_conversations")],
+    ])
+
+
+def format_history(user_id, limit_chars=3700):
+    """История диалога одним сообщением (лимит Telegram — 4096 символов)."""
+
+    messages = get_messages(user_id)
+
+    if not messages:
+        return "Сообщений пока нет."
+
+    blocks = []
+    total = 0
+
+    # идём от новых к старым, пока влезает
+    for m in reversed(messages):
+
+        try:
+            ts = datetime.strptime(
+                m["created_at"], "%Y-%m-%d %H:%M:%S"
+            ).strftime("%d.%m %H:%M")
+        except Exception:
+            ts = m["created_at"]
+
+        label = SENDER_LABELS.get(m["sender"], m["sender"])
+
+        block = f"{ts} · {label}\n{m['text']}"
+        block = block[:limit_chars]
+
+        if total + len(block) + 2 > limit_chars:
+            blocks.append("… более ранние сообщения скрыты")
+            break
+
+        blocks.append(block)
+        total += len(block) + 2
+
+    return "\n\n".join(reversed(blocks))
+
 
 #
 # Функция обработчик старта бота владельцем
@@ -25,59 +129,13 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 async def owner_start(update, context):
 
 #
-# Кнопки панели управления
-#
-    keyboard = [
-        [
-            InlineKeyboardButton(
-                "📨 Активные разговоры",
-                callback_data="owner_conversations",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "📢 Сообщение всем пользователям",
-                callback_data="owner_broadcast",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "📢 Рассылка по тегу",
-                callback_data="owner_tag_broadcast",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "➕ Добавить пользователя в группу",
-                callback_data="owner_add_user",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "➖ Убрать пользователя из группы",
-                callback_data="owner_remove_user",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "📋 Все теги",
-                callback_data="owner_all_tags",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                "👥 Пользователи по тегу",
-                callback_data="owner_users_by_tag",
-            )
-        ],
-    ]
-#
 # Сообщение панели управления
 #
     await update.message.reply_text(
         "Панель управления",
-        reply_markup=InlineKeyboardMarkup(keyboard),
+        reply_markup=build_main_keyboard(),
     )
+
 
 #
 # Функция-обработчик нажатия на кнопки стартового меню
@@ -96,44 +154,21 @@ async def owner_button(
 
     # Возврат в главное меню
     if data == "owner_back":
-        selected_conversations.pop(query.from_user.id, None)
 
-        # Сброс режимов ввода
-        context.user_data.pop("manual_add_user", None)
-        context.user_data.pop("manual_remove_user", None)
-        context.user_data.pop("broadcast_mode", None)
-        context.user_data.pop("tag_broadcast_message", None)
-        context.user_data.pop("create_tag_user", None)
-        context.user_data.pop("broadcast_tag", None)
-        
-        keyboard = [
-            [InlineKeyboardButton("📨 Активные разговоры", callback_data="owner_conversations")],
-            [InlineKeyboardButton("📢 Сообщение всем пользователям", callback_data="owner_broadcast")],
-            [InlineKeyboardButton("📢 Рассылка по тегу", callback_data="owner_tag_broadcast")],
-            [InlineKeyboardButton("➕ Добавить пользователя в группу", callback_data="owner_add_user")],
-            [InlineKeyboardButton("➖ Убрать пользователя из группы", callback_data="owner_remove_user")],
-            [InlineKeyboardButton("📋 Все теги", callback_data="owner_all_tags")],
-            [InlineKeyboardButton("👥 Пользователи по тегу", callback_data="owner_users_by_tag")],
-        ]
+        reset_input_modes(context)
 
         await query.message.reply_text(
             "Панель управления",
-            reply_markup=InlineKeyboardMarkup(keyboard),
+            reply_markup=build_main_keyboard(),
         )
 
         return True
 
     # Возврат к списку разговоров
     if data == "owner_back_conversations":
-        selected_conversations.pop(query.from_user.id, None)
 
-        # Сброс режимов ввода
-        context.user_data.pop("manual_add_user", None)
-        context.user_data.pop("manual_remove_user", None)
-        context.user_data.pop("broadcast_mode", None)
-        context.user_data.pop("tag_broadcast_message", None)
-        context.user_data.pop("create_tag_user", None)
-        context.user_data.pop("broadcast_tag", None)
+        reset_input_modes(context)
+
         users = get_all_users()
 
         keyboard = []
@@ -145,7 +180,7 @@ async def owner_button(
                     callback_data=f"open_{user_id}",
                 )
             ])
-        
+
         keyboard.append([
             InlineKeyboardButton(
                 "⬅️ Назад",
@@ -162,39 +197,14 @@ async def owner_button(
 
     # Возврат в меню конкретного пользователя
     if data.startswith("owner_back_user_"):
-        selected_conversations.pop(query.from_user.id, None)
 
-        # Сброс режимов ввода
-        context.user_data.pop("manual_add_user", None)
-        context.user_data.pop("manual_remove_user", None)
-        context.user_data.pop("broadcast_mode", None)
-        context.user_data.pop("tag_broadcast_message", None)
-        context.user_data.pop("create_tag_user", None)
-        context.user_data.pop("broadcast_tag", None)
-        
+        reset_input_modes(context)
+
         user_id = int(data.replace("owner_back_user_", ""))
-
-        delete_on_expiration = get_delete_on_expiration(user_id)
-
-        delete_button_text = (
-            "🗑 Удалять при окончании: ВКЛ"
-            if delete_on_expiration
-            else "🗑 Удалять при окончании: ВЫКЛ"
-        )
-
-        keyboard = [
-            [InlineKeyboardButton("📋 Теги", callback_data=f"tag_list_{user_id}")],
-            [InlineKeyboardButton("🏷 Добавить тег", callback_data=f"tag_add_{user_id}")],
-            [InlineKeyboardButton("❌ Удалить тег", callback_data=f"tag_remove_{user_id}")],
-            [InlineKeyboardButton(delete_button_text, callback_data=f"toggle_delete_{user_id}")],
-            [InlineKeyboardButton("➕ Добавить в группу", callback_data=f"add_{user_id}")],
-            [InlineKeyboardButton("➖ Удалить из группы", callback_data=f"remove_{user_id}")],
-            [InlineKeyboardButton("⬅️ Назад", callback_data="owner_back_conversations")],
-        ]
 
         await query.message.reply_text(
             f"Пользователь: {user_id}",
-            reply_markup=InlineKeyboardMarkup(keyboard),
+            reply_markup=build_user_keyboard(user_id),
         )
 
         return True
@@ -208,48 +218,39 @@ async def owner_button(
 
         buttons = []
 
-        for (
-            user_id,
-            username,
-        ) in users:
+        for user_id, username in users:
 
-#
-# Меню разговоров с кнопкой для каждого пользователя
-#
-            buttons.append(
-                [
-                    InlineKeyboardButton(
 #
 # Кнопка выбора каждого пользователя
 #
-                        f"{username} ({user_id})",
-                        callback_data=f"open_{user_id}",
-                    )
-                ]
-            )
+            buttons.append([
+                InlineKeyboardButton(
+                    f"{username} ({user_id})",
+                    callback_data=f"open_{user_id}",
+                )
+            ])
 
 #
 # Кнопка если разговоров с пользователями нету
 #
         if not buttons:
 
-            buttons.append(
-                [
-                    InlineKeyboardButton(
-                        "Нет пользователей",
-                        callback_data="noop",
-                    )
-                ]
-            )
+            buttons.append([
+                InlineKeyboardButton(
+                    "Нет пользователей",
+                    callback_data="noop",
+                )
+            ])
+
         buttons.append([
             InlineKeyboardButton(
                 "⬅️ Назад",
                 callback_data="owner_back",
             )
         ])
-        
+
 #
-# Сообщение меню разговоров с пользователями 
+# Сообщение меню разговоров с пользователями
 #
         await query.message.reply_text(
             "Активные разговоры:",
@@ -259,12 +260,14 @@ async def owner_button(
         return True
 
     if data == "owner_add_user":
+
         keyboard = [[
             InlineKeyboardButton(
                 "⬅️ Назад",
                 callback_data="owner_back",
             )
         ]]
+
         context.user_data["manual_add_user"] = True
 
 #
@@ -272,18 +275,20 @@ async def owner_button(
 #
         await query.message.reply_text(
             "Пришлите ID пользователя которого нужно добавить:",
-            reply_markup=InlineKeyboardMarkup(keyboard)
+            reply_markup=InlineKeyboardMarkup(keyboard),
         )
 
         return True
 
     if data == "owner_remove_user":
+
         keyboard = [[
             InlineKeyboardButton(
                 "⬅️ Назад",
                 callback_data="owner_back",
             )
         ]]
+
         context.user_data["manual_remove_user"] = True
 
 #
@@ -291,24 +296,29 @@ async def owner_button(
 #
         await query.message.reply_text(
             "Пришлите ID пользователя которого нужно удалить:",
-            reply_markup=InlineKeyboardMarkup(keyboard)
+            reply_markup=InlineKeyboardMarkup(keyboard),
         )
 
         return True
-    
+
     if data == "owner_broadcast":
+
         keyboard = [[
             InlineKeyboardButton(
                 "⬅️ Назад",
                 callback_data="owner_back",
             )
         ]]
+
         context.user_data["broadcast_mode"] = True
 
 #
 # Сообщение рассылки
 #
-        await query.message.reply_text("Напишите сообщение всем пользователям:", reply_markup=InlineKeyboardMarkup(keyboard))
+        await query.message.reply_text(
+            "Напишите сообщение всем пользователям:",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
 
         return True
 
@@ -344,86 +354,94 @@ async def owner_button(
 
         return True
 
-    if data.startswith("open_"):
-
-        user_id = int(data.replace("open_", ""))
-
-        selected_conversations[query.from_user.id] = user_id
-
-        delete_on_expiration = get_delete_on_expiration(user_id)
-
 #
-# Текст кнопки переключения автоудаления
+# Открыть разговор: показать историю из базы
 #
-        if delete_on_expiration:
-            delete_button_text = "🗑 Удалять при окончании: ВКЛ"
-        else:
-            delete_button_text = "🗑 Удалять при окончании: ВЫКЛ"
+    if data.startswith("conv_open_"):
 
-#
-# Кнопки меню управления пользователем
-#
+        user_id = int(data.replace("conv_open_", ""))
+
+        # выходим из режима чата, если он был включён
+        context.user_data.pop("chat_with", None)
+
         keyboard = [
-            [
-                InlineKeyboardButton(
-                    "📋 Теги",
-                    callback_data=f"tag_list_{user_id}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "🏷 Добавить тег",
-                    callback_data=f"tag_add_{user_id}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "❌ Удалить тег",
-                    callback_data=f"tag_remove_{user_id}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    delete_button_text,
-                    callback_data=f"toggle_delete_{user_id}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "➕ Добавить в группу",
-                    callback_data=f"add_{user_id}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "➖ Удалить из группы",
-                    callback_data=f"remove_{user_id}",
-                )
-            ],
+            [InlineKeyboardButton("✍️ Написать сообщение", callback_data=f"conv_write_{user_id}")],
+            [InlineKeyboardButton("🗑 Закрыть разговор", callback_data=f"conv_close_{user_id}")],
+            [InlineKeyboardButton("⬅️ Назад", callback_data=f"open_{user_id}")],
         ]
 
-        keyboard.append([
-            InlineKeyboardButton(
-                "⬅️ Назад",
-                callback_data="owner_back_conversations",
-            )
-        ])
-
         await query.message.reply_text(
-            f"Пользователь: {user_id}",
+            f"💬 Разговор с пользователем {user_id}\n\n"
+            + format_history(user_id),
             reply_markup=InlineKeyboardMarkup(keyboard),
         )
 
         return True
 
 #
-# Обновление текста кнопок после переключения автоудаления
+# Войти в режим чата с пользователем
+#
+    if data.startswith("conv_write_"):
+
+        user_id = int(data.replace("conv_write_", ""))
+
+        context.user_data["chat_with"] = user_id
+
+        keyboard = [[
+            InlineKeyboardButton(
+                "⬅️ К разговору",
+                callback_data=f"conv_open_{user_id}",
+            )
+        ]]
+
+        await query.message.reply_text(
+            f"✍️ Режим чата с пользователем {user_id}.\n"
+            "Всё, что вы напишете, уйдёт ему. Выйти: «К разговору».",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
+
+        return True
+
+#
+# Закрыть разговор: удалить историю и вернуться в меню пользователя
+#
+    if data.startswith("conv_close_"):
+
+        user_id = int(data.replace("conv_close_", ""))
+
+        delete_messages(user_id)
+
+        context.user_data.pop("chat_with", None)
+
+        await query.message.reply_text("🗑 Разговор удалён.")
+
+        await query.message.reply_text(
+            f"Пользователь: {user_id}",
+            reply_markup=build_user_keyboard(user_id),
+        )
+
+        return True
+
+#
+# Меню пользователя
+#
+    if data.startswith("open_"):
+
+        user_id = int(data.replace("open_", ""))
+
+        await query.message.reply_text(
+            f"Пользователь: {user_id}",
+            reply_markup=build_user_keyboard(user_id),
+        )
+
+        return True
+
+#
+# Переключение автоудаления
 #
     if data.startswith("toggle_delete_"):
 
-        user_id = int(
-            data.replace("toggle_delete_", "")
-        )
+        user_id = int(data.replace("toggle_delete_", ""))
 
         new_value = toggle_delete_on_expiration(user_id)
 
@@ -434,64 +452,9 @@ async def owner_button(
             )
             return True
 
-        delete_button_text = (
-            "🗑 Удалять при окончании: ВКЛ"
-            if new_value
-            else
-            "🗑 Удалять при окончании: ВЫКЛ"
-        )
-
-        keyboard = [
-            [
-                InlineKeyboardButton(
-                    "📋 Теги",
-                    callback_data=f"tag_list_{user_id}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "🏷 Добавить тег",
-                    callback_data=f"tag_add_{user_id}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "❌ Удалить тег",
-                    callback_data=f"tag_remove_{user_id}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    delete_button_text,
-                    callback_data=f"toggle_delete_{user_id}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "➕ Добавить в группу",
-                    callback_data=f"add_{user_id}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "➖ Удалить из группы",
-                    callback_data=f"remove_{user_id}",
-                )
-            ],
-        ]
-
-        keyboard.append([
-            InlineKeyboardButton(
-                "⬅️ Назад",
-                callback_data="owner_back_conversations",
-            )
-        ])
-
         await query.edit_message_reply_markup(
-            reply_markup=InlineKeyboardMarkup(keyboard)
+            reply_markup=build_user_keyboard(user_id)
         )
-
-        await query.answer()
 
         return True
 
@@ -545,15 +508,12 @@ async def owner_button(
             )
         ]]
 
+#
+# Список тегов пользователя (или сообщение, что тегов нет)
+#
         await query.message.reply_text(
-#
-# Сообщение со списком тегов у пользователя если они есть
-#
-            ("Теги:\n" + "\n".join(tags) if tags 
-#
-# Сообщение если у пользователя нету тегов
-#
-            else "Нет тегов"), reply_markup=InlineKeyboardMarkup(keyboard)
+            "Теги:\n" + "\n".join(tags) if tags else "Нет тегов",
+            reply_markup=InlineKeyboardMarkup(keyboard),
         )
 
         return True
@@ -583,6 +543,7 @@ async def owner_button(
         keyboard = []
 
         for tag in tags:
+
             tag_id = tag_ids.get(tag)
 
             if tag_id is None:
@@ -633,7 +594,6 @@ async def owner_button(
 
         return True
 
-    
     if data.startswith("new_tag|"):
 
         user_id = int(data.split("|", 1)[1])
@@ -712,10 +672,10 @@ async def owner_button(
         keyboard = [[
             InlineKeyboardButton(
                 "⬅️ Назад",
-                callback_data=f"owner_back",
+                callback_data="owner_back",
             )
         ]]
-        
+
         user_id = int(data.replace("add_", ""))
 
         try:
@@ -725,35 +685,49 @@ async def owner_button(
                 member_limit=1,
             )
 
-            await context.bot.send_message(
-                user_id,
+            link_text = "Ссылка для входа:\n\n" f"{invite.invite_link}"
+
 #
 # Сообщение пользователю при добавлении его вручную
 #
-                "Ссылка для входа:\n\n" f"{invite.invite_link}", 
+            await context.bot.send_message(
+                user_id,
+                link_text,
             )
+
+            add_message(user_id, "owner", link_text)
+
 #
 # Сообщение админу при добавлении пользователя вручную
 #
-            await query.message.reply_text("✅ Ссылка отправлена.", reply_markup=InlineKeyboardMarkup(keyboard),)
+            await query.message.reply_text(
+                "✅ Ссылка отправлена.",
+                reply_markup=InlineKeyboardMarkup(keyboard),
+            )
 
         except Exception as e:
 
             traceback.print_exc()
+
 #
 # Сообщение админу на случай ошибки при добавлении пользователя вручную
 #
-            await query.message.reply_text(f"Ошибка:\n{e}", reply_markup=InlineKeyboardMarkup(keyboard),)
+            await query.message.reply_text(
+                f"Ошибка:\n{e}",
+                reply_markup=InlineKeyboardMarkup(keyboard),
+            )
 
         return True
 
     if data.startswith("remove_"):
+
         keyboard = [[
             InlineKeyboardButton(
                 "⬅️ Назад",
-                callback_data=f"owner_back",
+                callback_data="owner_back",
             )
         ]]
+
         user_id = int(data.replace("remove_", ""))
 
         try:
@@ -769,26 +743,36 @@ async def owner_button(
             )
 
             deactivate_subscription(user_id)
+
 #
 # Сообщение админу при удалении пользователя вручную
 #
-            await query.message.reply_text("✅ Пользователь удалён из канала.", reply_markup=InlineKeyboardMarkup(keyboard),)
+            await query.message.reply_text(
+                "✅ Пользователь удалён из канала.",
+                reply_markup=InlineKeyboardMarkup(keyboard),
+            )
 
         except Exception as e:
+
 #
 # Сообщение админу на случай ошибки при удалении пользователя вручную
 #
-            await query.message.reply_text(f"Ошибка:\n{e}", reply_markup=InlineKeyboardMarkup(keyboard),)
+            await query.message.reply_text(
+                f"Ошибка:\n{e}",
+                reply_markup=InlineKeyboardMarkup(keyboard),
+            )
 
         return True
 
     if data == "owner_all_tags":
+
         keyboard = [[
             InlineKeyboardButton(
                 "⬅️ Назад",
-                callback_data=f"owner_back",
+                callback_data="owner_back",
             )
         ]]
+
         tags = get_all_tags()
 
         if not tags:
@@ -805,7 +789,10 @@ async def owner_button(
                 f"🏷 {tag} — {count} пользователей\n"
             )
 
-        await query.message.reply_text(message, reply_markup=InlineKeyboardMarkup(keyboard),)
+        await query.message.reply_text(
+            message,
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
 
         return True
 
@@ -877,6 +864,7 @@ async def owner_button(
         message = f"👥 Пользователи с тегом {tag}:\n\n"
 
         for user_id, username in users:
+
             username_text = f"@{username}" if username else "Без username"
 
             message += (
@@ -889,7 +877,7 @@ async def owner_button(
             reply_markup=InlineKeyboardMarkup(keyboard),
         )
 
-    return True
+        return True
 
     if data == "noop":
         return True
@@ -906,6 +894,7 @@ async def owner_message(
     text = update.message.text
 
     if context.user_data.get("create_tag_user") is not None:
+
         user_id = context.user_data.pop("create_tag_user")
 
         tag = normalize_tag(text)
@@ -914,6 +903,7 @@ async def owner_message(
             user_id,
             tag,
         )
+
 #
 # Сообщение-подтверждение добавления созданного тега пользователю
 #
@@ -933,16 +923,21 @@ async def owner_message(
                 chat_id=CHANNEL_ID,
                 member_limit=1,
             )
+
+            link_text = "Ссылка:\n\n" f"{invite.invite_link}"
+
 #
 # Сообщение пользователю со ссылкой на канал при добавлении его вручную (по айди)
 #
             await context.bot.send_message(
                 user_id,
-                "Ссылка:\n\n" f"{invite.invite_link}",
+                link_text,
             )
 
+            add_message(user_id, "owner", link_text)
+
 #
-# Сообщение подтверждение отправки пользователю ссылки при добавлении его вручную (по айди)
+# Сообщение подтверждение отправки пользователю ссылки (по айди)
 #
             await update.message.reply_text("✅ Ссылка отправлена.")
 
@@ -971,6 +966,7 @@ async def owner_message(
             )
 
             deactivate_subscription(user_id)
+
 #
 # Сообщение-подтверждение удаления пользователя из канала вручную (по айди)
 #
@@ -996,6 +992,7 @@ async def owner_message(
         for user_id, username in users:
 
             try:
+
                 await context.bot.send_message(
                     user_id,
                     f"📢 Сообщение владельца:\n\n{text}",
@@ -1006,6 +1003,8 @@ async def owner_message(
                         )
                     ]]),
                 )
+
+                add_message(user_id, "broadcast", text)
 
                 count += 1
 
@@ -1031,11 +1030,11 @@ async def owner_message(
 
             try:
 
-                await context.bot.send_message(
-                    user_id,
 #
 # Сообщение пользователю от владельца (при рассылке всем)
 #
+                await context.bot.send_message(
+                    user_id,
                     f"📢 Сообщение владельца:\n\n{text}",
                     reply_markup=InlineKeyboardMarkup([
                         [
@@ -1047,11 +1046,14 @@ async def owner_message(
                     ]),
                 )
 
+                add_message(user_id, "broadcast", text)
+
                 count += 1
 
             except Exception:
 
                 pass
+
 #
 # Сообщение-подтверждение успешной рассылки всем
 #
@@ -1059,23 +1061,29 @@ async def owner_message(
 
         return
 
-    selected_user = selected_conversations.get(update.effective_user.id)
+#
+# Режим чата с выбранным пользователем
+#
+    selected_user = context.user_data.get("chat_with")
 
     if not selected_user:
+
 #
-# Сообщение админу если он пишет сообщение боту не выбрав пользователя сначала
+# Сообщение админу если он пишет боту, не включив режим чата
 #
-        await update.message.reply_text("Сначала выберите пользователя.")
+        await update.message.reply_text(
+            "Сначала выберите пользователя и нажмите «Написать сообщение»."
+        )
 
         return
 
     try:
 
-        await context.bot.send_message(
-            selected_user,
 #
 # Сообщение пользователю от владельца (если админ пишет лично ему)
 #
+        await context.bot.send_message(
+            selected_user,
             f"📢 Сообщение владельца:\n\n{text}",
             reply_markup=InlineKeyboardMarkup([
                 [
@@ -1087,10 +1095,20 @@ async def owner_message(
             ]),
         )
 
+        add_message(selected_user, "owner", text)
+
 #
-# Сообщение-подтверждение отправки пользователю от владельца 
+# Сообщение-подтверждение отправки пользователю от владельца
 #
-        await update.message.reply_text("Сообщение отправлено.")
+        await update.message.reply_text(
+            "Сообщение отправлено.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    "⬅️ К разговору",
+                    callback_data=f"conv_open_{selected_user}",
+                )
+            ]]),
+        )
 
     except Exception as e:
 
