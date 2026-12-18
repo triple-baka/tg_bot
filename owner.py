@@ -26,7 +26,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 #
 SENDER_LABELS = {
     "user": "👤 Пользователь",
-    "owner": "🧑‍💼 Вы",
+    "owner": "💼 Админ",
     "broadcast": "📢 Рассылка",
     "bot": "🤖 Бот",
 }
