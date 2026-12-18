@@ -366,7 +366,6 @@ async def owner_button(
 
         keyboard = [
             [InlineKeyboardButton("✍️ Написать сообщение", callback_data=f"conv_write_{user_id}")],
-            [InlineKeyboardButton("🗑 Закрыть разговор", callback_data=f"conv_close_{user_id}")],
             [InlineKeyboardButton("⬅️ Назад", callback_data=f"open_{user_id}")],
         ]
 
@@ -398,26 +397,6 @@ async def owner_button(
             f"✍️ Режим чата с пользователем {user_id}.\n"
             "Всё, что вы напишете, уйдёт ему. Выйти: «К разговору».",
             reply_markup=InlineKeyboardMarkup(keyboard),
-        )
-
-        return True
-
-#
-# Закрыть разговор: удалить историю и вернуться в меню пользователя
-#
-    if data.startswith("conv_close_"):
-
-        user_id = int(data.replace("conv_close_", ""))
-
-        delete_messages(user_id)
-
-        context.user_data.pop("chat_with", None)
-
-        await query.message.reply_text("🗑 Разговор удалён.")
-
-        await query.message.reply_text(
-            f"Пользователь: {user_id}",
-            reply_markup=build_user_keyboard(user_id),
         )
 
         return True
